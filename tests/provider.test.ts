@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   calculateCost,
   clampThinkingLevel,
@@ -263,6 +266,34 @@ describe("credits and request advice", () => {
   });
 });
 describe("catalog persistence/startup", () => {
+  it("makes the saved catalog selectable before Pi calls its refresh callback", async () => {
+    const agentDir = await mkdtemp(join(tmpdir(), "refuseless-provider-"));
+    vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+    const stored = { models: catalogModels([entry]), checkedAt: 1 };
+    await writeFile(join(agentDir, "models-store.json"), JSON.stringify({ refuseless: stored }));
+    vi.stubEnv("REFUSELESS_API_KEY", "test-value");
+    const fetch = vi.fn().mockResolvedValue(response({ data: [{ ...entry, id: "unrelated" }] }));
+    vi.stubGlobal("fetch", fetch);
+    const online = await refuselessProvider();
+    expect(online.getModels()).toEqual(stored.models);
+    vi.stubEnv("PI_OFFLINE", "1");
+    const offline = await refuselessProvider();
+    expect(offline.getModels()).toEqual(stored.models);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it("does not rewrite an unchanged warm startup catalog", async () => {
+    vi.stubEnv("REFUSELESS_API_KEY", "test-value");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [entry] })));
+    const provider = await refuselessProvider();
+    const stored = { models: catalogModels([entry]), checkedAt: 1 };
+    const publish = vi.fn<Parameters<NonNullable<typeof provider.refreshModels>>[0]["publish"]>(async (pub) => {
+      pub.update?.();
+      return true;
+    });
+    await provider.refreshModels!({ stored, allowNetwork: false, signal: new AbortController().signal, publish });
+    expect(provider.getModels()).toEqual(stored.models);
+    expect(publish.mock.calls.every(([pub]) => !pub.persist)).toBe(true);
+  });
   it("primes first env startup and publishes through native store; restores offline without fetch", async () => {
     vi.stubEnv("REFUSELESS_API_KEY", "test-value");
     const fetch = vi.fn().mockResolvedValue(response({ data: [entry] }));
@@ -290,7 +321,7 @@ describe("catalog persistence/startup", () => {
         return true;
       },
     });
-    expect(p.getModels()).toEqual([]);
+    expect(p.getModels().map(({ id }) => id)).toEqual([entry.id]);
     vi.stubEnv("PI_OFFLINE", "1");
     const offline = await refuselessProvider();
     await offline.refreshModels!({
@@ -326,34 +357,98 @@ describe("catalog persistence/startup", () => {
     expect(result.errors.size).toBe(0);
     expect(provider.getModels().map((model) => model.id)).toEqual([entry.id]);
   });
-  it("live empty catalog replaces stale list; failed fetch retains restored models", async () => {
-    vi.stubEnv("PI_OFFLINE", "1");
+  it.each([
+    ["empty", [], /empty/],
+    ["partial", [{ ...entry, id: "new-model" }], /missing previously known/],
+    ["malformed alongside known", [entry, { id: "bad" }], /malformed/],
+    ["duplicate IDs", [entry, entry], /duplicate/],
+  ])("rejects a live %s response without persisting it", async (_case, data, error) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data })));
     const p = await refuselessProvider();
-    const signal = new AbortController().signal;
     const stored = { models: catalogModels([entry]), checkedAt: 1 };
-    const publish = async (pub: any) => {
+    const publish = vi.fn<Parameters<NonNullable<typeof p.refreshModels>>[0]["publish"]>(async (pub) => {
       pub.update?.();
       return true;
-    };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [] })));
-    await p.refreshModels!({
+    });
+    await expect(p.refreshModels!({
       stored,
       allowNetwork: true,
       credential: { type: "api_key", key: "test-value" },
-      signal,
+      signal: new AbortController().signal,
       publish,
+    })).rejects.toThrow(error);
+    expect(p.getModels()).toEqual(stored.models);
+    expect(publish.mock.calls.every(([pub]) => !pub.persist)).toBe(true);
+  });
+  async function forcedRefreshFixture() {
+    const provider = await refuselessProvider();
+    const write = vi.fn().mockResolvedValue(undefined);
+    const stored = { models: catalogModels([entry]), checkedAt: 1 };
+    const models = createModels({
+      credentials: {
+        read: async () => ({ type: "api_key", key: "test-value" }),
+        list: async () => [], modify: vi.fn(), delete: vi.fn(),
+      },
+      modelsStore: { read: async () => stored, write, delete: vi.fn() },
     });
-    expect(p.getModels()).toEqual([]);
-    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
-    await expect(
-      p.refreshModels!({
-        stored,
-        allowNetwork: true,
-        credential: { type: "api_key", key: "test-value" },
-        signal,
-        publish,
-      }),
-    ).rejects.toThrow("offline");
-    expect(p.getModels()).toHaveLength(1);
+    models.setProvider(provider);
+    return { provider, write, stored, force: () => models.refresh({ force: true }) };
+  }
+  it("persists and selects a smaller well-formed catalog on explicit force", async () => {
+    const { provider, force, write } = await forcedRefreshFixture();
+    const remaining = { ...entry, id: "remaining" };
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [remaining] })));
+    expect((await force()).errors.size).toBe(0);
+    expect(provider.getModels()).toEqual(catalogModels([remaining]));
+    expect(write).toHaveBeenCalledExactlyOnceWith("refuseless", {
+      models: catalogModels([remaining]), checkedAt: expect.any(Number),
+    }, expect.anything());
+  });
+  it.each([
+    ["transport error", () => Promise.reject(new Error("offline"))],
+    ["503 with a valid-looking smaller list", () => Promise.resolve(response({ data: [{ ...entry, id: "remaining" }] }, 503))],
+    ["invalid row alongside a valid row", () => Promise.resolve(response({ data: [{ ...entry, id: "remaining" }, { id: "bad" }] }))],
+    ["empty list", () => Promise.resolve(response({ data: [] }))],
+  ] as const)("retains the last good catalog on forced %s", async (_case, fetch) => {
+    const { provider, force, write, stored } = await forcedRefreshFixture();
+    vi.stubGlobal("fetch", vi.fn(fetch));
+    expect((await force()).errors.has("refuseless")).toBe(true);
+    expect(provider.getModels()).toEqual(stored.models);
+    expect(write).not.toHaveBeenCalled();
+  });
+  it("retains models when a forced replacement cannot be persisted", async () => {
+    const { provider, force, write, stored } = await forcedRefreshFixture();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [{ ...entry, id: "remaining" }] })));
+    write.mockRejectedValue(Object.assign(new Error("read-only store"), { code: "EROFS" }));
+    expect((await force()).errors.get("refuseless")?.message).toBe("read-only store");
+    expect(provider.getModels()).toEqual(stored.models);
+  });
+  it("retains restored models after a thrown fetch, then publishes a complete expansion", async () => {
+    const p = await refuselessProvider();
+    const stored = { models: catalogModels([entry]), checkedAt: 1 };
+    const write = vi.fn().mockResolvedValue(undefined);
+    const models = createModels({
+      credentials: {
+        read: async () => ({ type: "api_key", key: "test-value" }),
+        list: async () => [], modify: vi.fn(), delete: vi.fn(),
+      },
+      modelsStore: { read: async () => stored, write, delete: vi.fn() },
+    });
+    models.setProvider(p);
+    const fetch = vi.fn().mockRejectedValue(new Error("offline"));
+    vi.stubGlobal("fetch", fetch);
+    const failed = await models.refresh();
+    expect(failed.errors.get("refuseless")?.message).toBe("offline");
+    expect(p.getModels()).toEqual(stored.models);
+    expect(write).not.toHaveBeenCalled();
+
+    const added = { ...entry, id: "new-model" };
+    fetch.mockResolvedValue(response({ data: [entry, added] }));
+    const recovered = await models.refresh();
+    expect(recovered.errors.size).toBe(0);
+    expect(p.getModels()).toEqual(catalogModels([entry, added]));
+    expect(write).toHaveBeenCalledExactlyOnceWith("refuseless", {
+      models: catalogModels([entry, added]), checkedAt: expect.any(Number),
+    }, expect.anything());
   });
 });

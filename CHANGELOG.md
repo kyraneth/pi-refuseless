@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2 - 2026-11-28
+
+- Keep the last good model catalog selectable when startup or a background refresh fails or returns an incomplete list.
+- Run `/refuseless refresh` online to accept a validated catalog that drops retired models or reflects changed account access.
+
 ## 0.1.1 - 2026-11-20
 
 - Resolve models at startup in restricted Pi children even when the catalog store cannot be written.

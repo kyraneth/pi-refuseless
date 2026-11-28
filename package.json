@@ -1,6 +1,6 @@
 {
   "name": "pi-refuseless-tether",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Native Refuseless provider, live model catalog and credits for Pi",
   "type": "module",
   "license": "MIT",

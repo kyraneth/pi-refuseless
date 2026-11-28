@@ -16,7 +16,7 @@ Choose **Refuseless** in `/model`, or use `pi --list-models refuseless` to see t
 
 ## Models, effort, and credits
 
-- **Models come from your account.** Context, image support, pricing, and available reasoning efforts come from the vendor catalog. An existing cached catalog can be used at an offline start; inference still needs network access.
+- **Models come from your account.** Context, image support, pricing, and available reasoning efforts come from the vendor catalog. An existing cached catalog can be used at an offline start; inference still needs network access. To remove retired models or update the list after changing accounts, run `/refuseless refresh` in an online Pi session. A failed refresh leaves the cached list intact.
 - **Effort follows the selected model.** Shift+Tab cycles the levels the model accepts. Where the model supports `off`, the provider sends it explicitly.
 - **Costs use the catalog's rates.** Pi accounts for cached input and any reported long-context tier. Missing pricing means the cost is unknown, not that inference is free.
 - **Credits are visible in Pi.** The footer shows available credit while you're on a Refuseless model. Run `/refuseless` for the balance and current model's prices. A low-credit estimate warns without blocking the request.

@@ -58,8 +58,8 @@ export default async function refuseless(pi: ExtensionAPI) {
   });
   let warned = false;
   pi.registerCommand("refuseless", {
-    description: "Show Refuseless credits and current model pricing",
-    async handler(_args, ctx) {
+    description: "Show Refuseless credits and prices; /refuseless refresh replaces the model catalog",
+    async handler(args, ctx) {
       const key = await ctx.modelRegistry.getApiKeyForProvider("refuseless");
       if (!key) {
         credits.clear();
@@ -69,6 +69,20 @@ export default async function refuseless(pi: ExtensionAPI) {
           "Refuseless: /login → Refuseless API key first.",
           "warning",
         );
+        return;
+      }
+      if (args.trim() === "refresh") {
+        if (process.env.PI_OFFLINE !== undefined) {
+          ctx.ui.notify("Refuseless: catalog refresh requires an online session.", "warning");
+          return;
+        }
+        const result = await ctx.modelRegistry.refresh({
+          providers: ["refuseless"], force: true, signal: ctx.signal,
+        });
+        if (result.aborted) return;
+        const error = result.errors.get("refuseless");
+        if (error) ctx.ui.notify(`Refuseless catalog unchanged: ${error.message}`, "error");
+        else ctx.ui.notify("Refuseless model catalog refreshed.", "info");
         return;
       }
       if (key !== currentKey) {

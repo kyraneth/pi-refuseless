@@ -1,8 +1,9 @@
-import { createProvider, type ApiKeyAuth } from "@earendil-works/pi-ai";
+import { createProvider, hasApi, type ApiKeyAuth, type Model, type RefreshModelsContext } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/compat";
 import { BASE_URL, USER_AGENT, getJson } from "./api.ts";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { catalogModels, type Entry } from "./catalog.ts";
 import { validateCredits } from "./credits.ts";
@@ -34,21 +35,54 @@ export const apiKeyAuth: ApiKeyAuth = {
       : undefined;
   },
 };
+async function fetchCatalog(key: string, signal?: AbortSignal, baseUrl = BASE_URL) {
+  const body = (await getJson("/models", key, signal, baseUrl)) as { data?: Entry[] } | undefined;
+  if (!Array.isArray(body?.data))
+    throw new Error("Refuseless catalog response has no data array.");
+  const models = catalogModels(body.data);
+  const ids = new Set(models.map(({ id }) => id));
+  if (!models.length || ids.size !== body.data.length)
+    throw new Error("Refuseless catalog response is empty, malformed or has duplicate model IDs.");
+  return { models, ids, checkedAt: Date.now() };
+}
+
+const providerId = "refuseless";
+
+function ownModels(models: NonNullable<RefreshModelsContext["stored"]>["models"]) {
+  return models.filter((model): model is Model<"openai-completions"> =>
+    model?.provider === providerId && typeof model.id === "string" && hasApi(model, "openai-completions"),
+  );
+}
+
+async function readStartupModels(agentDir: string) {
+  try {
+    // Pi can reach model selection without invoking refreshModels. Seed selection
+    // from its existing snapshot; a concurrent in-place write can make this read
+    // fail, so Pi's locked restore still runs normally. Never write this file here.
+    const file = await readFile(join(agentDir, "models-store.json"), "utf8");
+    const entry = JSON.parse(file.replace(/^\uFEFF/, ""))?.[providerId];
+    return Array.isArray(entry?.models) ? ownModels(entry.models) : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function refuselessProvider() {
-  // Pi 1.5.2 restores registered providers cache-only before initial model selection.
-  // Prime the native provider during its awaited factory, then publish through Pi's store.
-  // Read credentials only from the selected agent dir; never write/copy them ourselves.
+  const agentDir = getAgentDir();
+  const startupModels = await readStartupModels(agentDir);
+  // Stage discovery in the awaited factory, with only the selected directory's
+  // credential or environment fallback. Pi still owns publication and storage.
   let key = process.env.REFUSELESS_API_KEY?.trim();
   try {
     const stored = JSON.parse(
-      await readFile(join(getAgentDir(), "auth.json"), "utf8"),
+      await readFile(join(agentDir, "auth.json"), "utf8"),
     ).refuseless;
     if (stored?.type === "api_key" && typeof stored.key === "string")
       key = stored.key.trim() || key;
   } catch {
     /* Pi reports credential-store errors; an explicit env fallback still works. */
   }
-  let primed: ReturnType<typeof catalogModels> | undefined;
+  let primed: Awaited<ReturnType<typeof fetchCatalog>> | undefined;
   if (
     key &&
     !["1", "true", "yes"].includes(
@@ -57,71 +91,68 @@ export async function refuselessProvider() {
     !process.argv.includes("--offline")
   ) {
     try {
-      const body = (await getJson("/models", key)) as { data: Entry[] };
-      primed = catalogModels(body.data);
+      primed = await fetchCatalog(key);
     } catch {
       /* Native stored catalog remains usable when the service is unreachable. */
     }
   }
-  const provider = createProvider({
-    id: "refuseless",
+  const provider = createProvider<"openai-completions">({
+    id: providerId,
     name: "Refuseless",
     baseUrl: BASE_URL,
     headers: { "User-Agent": USER_AGENT },
     auth: { apiKey: apiKeyAuth },
     models: [],
     api: withRetryAfter(openAICompletionsApi()),
-    async fetchModels(context) {
-      const key =
-        context.credential?.type === "api_key"
-          ? context.credential.key
-          : undefined;
-      if (!key) return context.stored?.models ?? [];
-      const body = (await getJson(
-        "/models",
-        key,
-        context.signal,
-        context.baseUrl ?? BASE_URL,
-      )) as { data?: Entry[] };
-      if (!Array.isArray(body?.data))
-        throw new Error("Refuseless catalog response has no data array.");
-      return catalogModels(body.data);
-    },
   });
-  const primedAt = Date.now();
-  const refresh = provider.refreshModels!;
+  let selected: ReturnType<typeof provider.getModels> = startupModels.length ? startupModels : primed?.models ?? [];
+  provider.getModels = provider.getAllModels = () => selected;
   provider.refreshModels = async (context) => {
-    // Reuse createProvider's transactional restore/persist behavior with the already fetched data.
-    if (
-      primed !== undefined &&
-      !context.allowNetwork &&
-      (context.stored?.checkedAt ?? 0) <= primedAt
-    ) {
-      const snapshot = primed;
-      await refresh({
-        ...context,
-        stored: { models: snapshot, checkedAt: primedAt },
-        allowNetwork: false,
-        publish: async (publication) => {
-          let accepted: boolean;
-          try {
-            accepted = await context.publish({
-              ...publication,
-              persist: { models: snapshot, checkedAt: primedAt },
-            });
-          } catch (error) {
-            // Pi persists before applying the update. A read-only store must
-            // not prevent a child from using the catalog it just fetched.
-            const code = (error as NodeJS.ErrnoException | undefined)?.code;
-            if (code !== "EACCES" && code !== "EPERM" && code !== "EROFS")
-              throw error;
-            accepted = await context.publish(publication);
-          }
-          if (accepted) primed = undefined;
-          return accepted;
-        },
-      });
-    } else await refresh(context);
+    const { stored, publish, signal, allowNetwork, credential } = context;
+    if (signal.aborted) return;
+    if (stored) {
+      // A later restore must not shrink a catalog already in use in this process.
+      const known = new Map(selected.map((model) => [model.id, model]));
+      for (const model of ownModels(stored.models)) known.set(model.id, model);
+      if (!(await publish({ update: () => { selected = [...known.values()]; } })))
+        return;
+    }
+
+    const fromPrime = !allowNetwork;
+    const key = credential?.type === "api_key" ? credential.key : undefined;
+    const candidate = fromPrime
+      ? primed
+      : key ? await fetchCatalog(key, signal, context.baseUrl) : undefined;
+    if (!candidate || signal.aborted) return;
+    if (fromPrime && (stored?.checkedAt ?? 0) > candidate.checkedAt) return;
+    // Only an explicit network refresh can treat a validated smaller list as authoritative.
+    const forced = allowNetwork && context.force === true;
+    if (!forced && selected.some(({ id }) => !candidate.ids.has(id))) {
+      if (fromPrime) {
+        primed = undefined;
+        return;
+      }
+      throw new Error("Refuseless catalog response is missing previously known models.");
+    }
+
+    const { models, checkedAt } = candidate;
+    if (fromPrime && stored && isDeepStrictEqual(stored.models, models)) {
+      // Warm starts do not contend for a write just to advance the timestamp.
+      primed = undefined;
+      return;
+    }
+    const update = () => { selected = models; };
+    let accepted: boolean;
+    try {
+      accepted = await publish({ persist: { models, checkedAt }, update });
+    } catch (error) {
+      // A forced replacement must stay replaced on the next restore. If Pi
+      // cannot write it, leave both catalogs alone and surface the error.
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (forced || (code !== "EACCES" && code !== "EPERM" && code !== "EROFS")) throw error;
+      accepted = await publish({ update });
+    }
+    if (accepted) primed = undefined;
   };
   return provider;
 }
