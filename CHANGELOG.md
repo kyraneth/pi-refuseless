@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.4
+
+- Clarify that the connector uses a Refuseless API key and Pi keeps the prompt, tools and history. Add release description checks using pi-tether-core 0.1.4 as a development dependency only.
+
 ## 0.1.3 - 2026-12-14
 
 - Tie the cached model catalog to the API key that fetched it, using a one-way digest. A different key, or none, is not offered or compared against another key's models, and a new key's catalog is accepted without a forced refresh. Limits owned by Pi (cached picker objects, `models.json` overrides, overlapping refreshes across processes) are documented. Snapshots from older versions are not reused; the next online start fetches the key's own list.

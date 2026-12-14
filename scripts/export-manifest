@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 process.umask(0o002);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // Only these roots are public. New directories never enter the export implicitly.
-const allowlist = ['.gitignore', 'LICENSE', 'README.md', 'DETAILS.md', 'CHANGELOG.md', 'package.json', 'src', 'tests', 'tsconfig.json',
+const allowlist = ['.gitignore', 'LICENSE', 'README.md', 'META.json', 'DETAILS.md', 'CHANGELOG.md', 'RELEASE-NOTES.md', 'package.json', 'package-lock.json', 'src', 'tests', 'tsconfig.json',
   'scripts/effort-table.mjs', 'scripts/export-manifest', 'scripts/check-public-tree.mjs'];
 const files = [];
 function visit(path) {

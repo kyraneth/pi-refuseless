@@ -1,6 +1,16 @@
 # pi-refuseless-tether
 
-Use [Refuseless](https://refuseless.com) models in [Pi](https://pi.dev) with a validated API-key login, a live model catalog, and credit and cost information in Pi.
+Use your Refuseless API key in [Pi](https://pi.dev) through the Refuseless API; Pi runs your tools and keeps your history, with Pi's exact system prompt.
+
+## How it works
+
+- **Client:** Uses the Refuseless API.
+- **Access:** Uses your Refuseless API key.
+- **System prompt:** Preserves Pi's system prompt text byte for byte.
+- **Tools:** Pi runs your tools.
+- **History:** Pi keeps your conversation history.
+
+This is a native Pi provider, not a coding-client relay. Pi sends the system prompt and conversation through its OpenAI-compatible provider interface. The live catalog, credits and costs are visible in Pi.
 
 ## Install
 
@@ -20,8 +30,6 @@ Choose **Refuseless** in `/model`, or use `pi --list-models refuseless` to see t
 - **Effort follows the selected model.** Shift+Tab cycles the levels the model accepts. Where the model supports `off`, the provider sends it explicitly.
 - **Costs use the catalog's rates.** Pi accounts for cached input and any reported long-context tier. Missing pricing means the cost is unknown, not that inference is free.
 - **Credits are visible in Pi.** The footer shows available credit while you're on a Refuseless model. Run `/refuseless` for the balance and current model's prices. A low-credit estimate warns without blocking the request.
-
-Pi keeps your session and runs its tools. Refuseless serves the model over its API.
 
 ## Moving from `models.json`
 

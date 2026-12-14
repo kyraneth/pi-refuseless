@@ -1,0 +1,19 @@
+{
+  "npmDescription": "Use your Refuseless API key in Pi through the Refuseless API; Pi runs your tools and keeps your history, with Pi's exact system prompt.",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "refuseless",
+    "provider",
+    "llm"
+  ],
+  "githubDescription": "Use your Refuseless API key in Pi through the Refuseless API; Pi runs your tools and keeps your history, with Pi's exact system prompt.",
+  "githubTopics": [
+    "pi",
+    "pi-package",
+    "refuseless",
+    "llm-provider",
+    "typescript"
+  ],
+  "homepage": "https://github.com/kyraneth/pi-refuseless#readme"
+}

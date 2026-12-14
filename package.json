@@ -1,7 +1,15 @@
 {
   "name": "pi-refuseless-tether",
-  "version": "0.1.3",
-  "description": "Native Refuseless provider, live model catalog and credits for Pi",
+  "version": "0.1.4",
+  "description": "Use your Refuseless API key in Pi through the Refuseless API; Pi runs your tools and keeps your history, with Pi's exact system prompt.",
+  "piTether": {
+    "prompt": "exact",
+    "tools": "pi",
+    "history": "pi",
+    "client": "Refuseless API",
+    "subscription": null,
+    "apiKeyIssuer": "Refuseless"
+  },
   "type": "module",
   "license": "MIT",
   "author": "kyraneth",
@@ -39,6 +47,7 @@
     "@earendil-works/pi-ai": "1.5.2",
     "@earendil-works/pi-coding-agent": "1.5.2",
     "@types/node": "26.6.2",
+    "pi-tether-core": "0.1.4",
     "typescript": "5.9.3",
     "vitest": "3.2.7"
   },

@@ -1,7 +1,9 @@
 import { it, expect, vi, afterEach } from "vitest";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/compat";
+import { assertTetherPrompt } from "pi-tether-core/description";
 import { catalogModels } from "../src/catalog.ts";
+import { refuselessProvider } from "../src/provider.ts";
 const model = catalogModels([
   {
     id: "test",
@@ -47,7 +49,34 @@ const success = () =>
       },
     },
   ]);
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+it("sends the declared, unchanged Pi system prompt in the native API request", async () => {
+  vi.stubEnv("PI_OFFLINE", "1");
+  vi.stubEnv("REFUSELESS_API_KEY", "");
+  const original = "Pi's exact café text.  \n";
+  const fixture = normalizeContext({
+    systemPrompt: original,
+    messages: [{ role: "user", content: "OK", timestamp: 0 }],
+  });
+  const provider = await refuselessProvider();
+  let instructions: Array<{ role: string; content: string }> = [];
+  const result = await provider.streamSimple(model, fixture, {
+    apiKey: "test-value",
+    fetch: async (input, init) => {
+      const wire = await new Request(input, init).json() as { messages: typeof instructions };
+      instructions = wire.messages.filter(({ role }) => role === "system" || role === "developer");
+      return success();
+    },
+  }).result();
+  expect(result.stopReason).toBe("stop");
+  expect(instructions).toHaveLength(1);
+  assertTetherPrompt(new URL("../", import.meta.url), { original, stagedSystem: instructions[0].content });
+});
+
 it("delegated native adapter sends explicit off, clamps duplicates, and accounts cached tokens", async () => {
   for (const [requested, wire] of [
     [undefined, "off"],
