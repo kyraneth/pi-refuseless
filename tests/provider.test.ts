@@ -9,7 +9,8 @@ import {
   createModels,
 } from "@earendil-works/pi-ai";
 import { catalogModels, displayName, type Entry } from "../src/catalog.ts";
-import { apiKeyAuth, refuselessProvider } from "../src/provider.ts";
+import { apiKeyAuth, catalogScope, refuselessProvider, type CatalogChange } from "../src/provider.ts";
+import { changeText } from "../src/index.ts";
 import { CreditsReader, creditsText, estimateHold } from "../src/credits.ts";
 import { getJson } from "../src/api.ts";
 const entry: Entry = {
@@ -62,6 +63,19 @@ describe("catalog", () => {
     expect(m.cost.cacheRead).toBe(0.025);
     expect(m.maxTokensSource).toContain("Documented fallback");
     expect(m.maxTokens).toBe(131072);
+  });
+  it("uses the catalog's max_output_tokens, falling back only when it is absent", () => {
+    const [big, small, absent] = catalogModels([
+      { ...entry, id: "big", max_output_tokens: 512000 },
+      { ...entry, id: "small", max_output_tokens: 66560 },
+      { ...entry, id: "absent" },
+    ]);
+    expect([big.maxTokens, small.maxTokens, absent.maxTokens]).toEqual([512000, 66560, 131072]);
+    expect(big.maxTokensSource).toBe("Catalog max_output_tokens");
+    expect(absent.maxTokensSource).toContain("Documented fallback");
+  });
+  it.each([-1, 0, null, "32768", 7.5])("treats max_output_tokens %j as an unreadable row, not an omission", (value) => {
+    expect(catalogModels([{ ...entry, max_output_tokens: value as any }])).toEqual([]);
   });
   it("uses flag rather than id for refusal-removal indication", () => {
     expect(displayName("glm-5.3-abliterated", false)).toBe("GLM 5.3");
@@ -265,27 +279,115 @@ describe("credits and request advice", () => {
     );
   });
 });
-describe("catalog persistence/startup", () => {
-  it("makes the saved catalog selectable before Pi calls its refresh callback", async () => {
+const keyA = "test-key-a";
+const keyB = "test-key-b";
+const bOnly = { ...entry, id: "b-only" };
+const scoped = (key: string, entries: Entry[], checkedAt = 1) => ({
+  models: catalogModels(entries), checkedAt, etag: catalogScope(key),
+});
+const ids = (p: { getModels(): readonly { id: string }[] }) => p.getModels().map(({ id }) => id);
+
+/** Pi's real Models runtime over an in-memory store and a switchable stored key. */
+async function runtime(initial: { key?: string; stored?: any } = {}) {
+  const changes: CatalogChange[] = [];
+  const provider = await refuselessProvider((c) => changes.push(c));
+  const state = { key: initial.key, stored: initial.stored as any };
+  const write = vi.fn(async (_id: string, value: any) => { state.stored = structuredClone(value); });
+  const models = createModels({
+    credentials: {
+      read: async () => (state.key ? { type: "api_key", key: state.key } : undefined),
+      list: async () => [], modify: vi.fn(), delete: vi.fn(),
+    },
+    modelsStore: { read: async () => structuredClone(state.stored), write, delete: vi.fn() },
+  });
+  models.setProvider(provider);
+  return { provider, models, state, write, changes };
+}
+
+describe("catalog bound to the API key", () => {
+  it("seeds startup only from this key's stored catalog, never another key's or an untagged one", async () => {
     const agentDir = await mkdtemp(join(tmpdir(), "refuseless-provider-"));
     vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
-    const stored = { models: catalogModels([entry]), checkedAt: 1 };
+    const stored = scoped(keyA, [entry]);
     await writeFile(join(agentDir, "models-store.json"), JSON.stringify({ refuseless: stored }));
-    vi.stubEnv("REFUSELESS_API_KEY", "test-value");
     const fetch = vi.fn().mockResolvedValue(response({ data: [{ ...entry, id: "unrelated" }] }));
     vi.stubGlobal("fetch", fetch);
-    const online = await refuselessProvider();
-    expect(online.getModels()).toEqual(stored.models);
     vi.stubEnv("PI_OFFLINE", "1");
-    const offline = await refuselessProvider();
-    expect(offline.getModels()).toEqual(stored.models);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    vi.stubEnv("REFUSELESS_API_KEY", keyA);
+    expect((await refuselessProvider()).getModels()).toEqual(stored.models);
+    vi.stubEnv("REFUSELESS_API_KEY", keyB);
+    expect((await refuselessProvider()).getModels()).toEqual([]);
+    await writeFile(join(agentDir, "models-store.json"), JSON.stringify({ refuseless: { ...stored, etag: undefined } }));
+    vi.stubEnv("REFUSELESS_API_KEY", keyA);
+    expect((await refuselessProvider()).getModels()).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
   });
+
+  it("stores only a one-way digest of the key", () => {
+    expect(catalogScope(keyA)).toMatch(/^refuseless-key:v1:[0-9a-f]{64}$/);
+    expect(catalogScope(keyA)).not.toContain(keyA);
+    expect(catalogScope(keyA)).not.toBe(catalogScope(keyB));
+    expect(catalogScope(keyA, "https://other.example/v1")).not.toBe(catalogScope(keyA));
+  });
+
+  it("switching A→B with disjoint models hides A at once and accepts B's list without force", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [entry] })));
+    const { provider, models, state, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    await models.refresh({ allowNetwork: false });
+    expect(ids(provider)).toEqual([entry.id]);
+    // What Pi does on /login: cache-only refresh with the new credential, then a network refresh.
+    state.key = keyB;
+    await models.refresh({ allowNetwork: false });
+    expect(ids(provider)).toEqual([]);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [bOnly] })));
+    expect((await models.refresh()).errors.size).toBe(0);
+    expect(ids(provider)).toEqual([bOnly.id]);
+    expect(state.stored.etag).toBe(catalogScope(keyB));
+    expect(changes).toEqual([]);
+    // Back to A: A's stored list is gone from the store (Pi keeps one entry), and B's is not shown.
+    state.key = keyA;
+    await models.refresh({ allowNetwork: false });
+    expect(ids(provider)).toEqual([]);
+  });
+
+  it("B offline or failing never shows A's catalog", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    const { provider, models, state, write } = await runtime({ key: keyB, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh()).errors.get("refuseless")?.message).toBe("offline");
+    expect(ids(provider)).toEqual([]);
+    expect(write).not.toHaveBeenCalled();
+    expect(state.stored.etag).toBe(catalogScope(keyA));
+  });
+
+  it("no key shows no catalog", async () => {
+    const { provider, models } = await runtime({ stored: scoped(keyA, [entry]) });
+    await models.refresh({ allowNetwork: false });
+    expect(ids(provider)).toEqual([]);
+  });
+
+  it("keeps the same key's last good catalog through an outage, then publishes an expansion", async () => {
+    const fetch = vi.fn().mockRejectedValue(new Error("offline"));
+    vi.stubGlobal("fetch", fetch);
+    const { provider, models, write } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh()).errors.get("refuseless")?.message).toBe("offline");
+    expect(ids(provider)).toEqual([entry.id]);
+    expect(write).not.toHaveBeenCalled();
+    const added = { ...entry, id: "new-model" };
+    fetch.mockResolvedValue(response({ data: [entry, added] }));
+    expect((await models.refresh()).errors.size).toBe(0);
+    expect(provider.getModels()).toEqual(catalogModels([entry, added]));
+    expect(write).toHaveBeenCalledExactlyOnceWith("refuseless", {
+      models: catalogModels([entry, added]), checkedAt: expect.any(Number), etag: catalogScope(keyA),
+    }, expect.anything());
+  });
+});
+
+describe("catalog persistence/startup", () => {
   it("does not rewrite an unchanged warm startup catalog", async () => {
-    vi.stubEnv("REFUSELESS_API_KEY", "test-value");
+    vi.stubEnv("REFUSELESS_API_KEY", keyA);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [entry] })));
     const provider = await refuselessProvider();
-    const stored = { models: catalogModels([entry]), checkedAt: 1 };
+    const stored = scoped(keyA, [entry]);
     const publish = vi.fn<Parameters<NonNullable<typeof provider.refreshModels>>[0]["publish"]>(async (pub) => {
       pub.update?.();
       return true;
@@ -294,161 +396,233 @@ describe("catalog persistence/startup", () => {
     expect(provider.getModels()).toEqual(stored.models);
     expect(publish.mock.calls.every(([pub]) => !pub.persist)).toBe(true);
   });
-  it("primes first env startup and publishes through native store; restores offline without fetch", async () => {
-    vi.stubEnv("REFUSELESS_API_KEY", "test-value");
+
+  it("primes first env startup, publishes this key's catalog, and restores offline without fetch", async () => {
+    vi.stubEnv("REFUSELESS_API_KEY", keyA);
     const fetch = vi.fn().mockResolvedValue(response({ data: [entry] }));
     vi.stubGlobal("fetch", fetch);
-    const p = await refuselessProvider();
-    let persisted: any;
-    const signal = new AbortController().signal;
-    await p.refreshModels!({
-      allowNetwork: false,
-      signal,
-      publish: async (pub) => {
-        if (pub.persist) persisted = pub.persist;
-        pub.update?.();
-        return true;
-      },
-    });
-    expect(p.getModels()[0].id).toBe(entry.id);
-    expect(persisted.models[0].cost.input).toBe(0.12);
-    await p.refreshModels!({
-      stored: { models: [], checkedAt: 1 },
-      allowNetwork: false,
-      signal,
-      publish: async (pub) => {
-        pub.update?.();
-        return true;
-      },
-    });
-    expect(p.getModels().map(({ id }) => id)).toEqual([entry.id]);
+    const first = await runtime();
+    expect((await first.models.refresh({ allowNetwork: false })).errors.size).toBe(0);
+    expect(ids(first.provider)).toEqual([entry.id]);
+    expect(first.state.stored).toEqual(scoped(keyA, [entry], expect.any(Number)));
     vi.stubEnv("PI_OFFLINE", "1");
-    const offline = await refuselessProvider();
-    await offline.refreshModels!({
-      stored: persisted,
-      allowNetwork: false,
-      signal,
-      publish: async (pub) => {
-        pub.update?.();
-        return true;
-      },
-    });
-    expect(offline.getModels()[0].input).toContain("image");
+    const offline = await runtime({ stored: first.state.stored });
+    await offline.models.refresh({ allowNetwork: false });
+    expect(offline.provider.getModels()[0].input).toContain("image");
     expect(fetch).toHaveBeenCalledTimes(1);
   });
+
+  it("discards a startup prime fetched with a different key than Pi resolves", async () => {
+    vi.stubEnv("REFUSELESS_API_KEY", keyA);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [entry] })));
+    const { provider, models, write } = await runtime({ key: keyB });
+    await models.refresh({ allowNetwork: false });
+    expect(ids(provider)).toEqual([]);
+    expect(write).not.toHaveBeenCalled();
+  });
+
   it("publishes the primed catalog when the native store denies writes", async () => {
-    vi.stubEnv("REFUSELESS_API_KEY", "test-value");
+    vi.stubEnv("REFUSELESS_API_KEY", keyA);
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [entry] })));
     const provider = await refuselessProvider();
     const write = vi.fn().mockRejectedValue(
       Object.assign(new Error("permission denied"), { code: "EACCES" }),
     );
     const models = createModels({
-      modelsStore: {
-        read: async () => ({ models: [], checkedAt: 1 }),
-        write,
-        delete: vi.fn(),
-      },
+      modelsStore: { read: async () => scoped(keyA, []), write, delete: vi.fn() },
     });
     models.setProvider(provider);
-
     const result = await models.refresh({ allowNetwork: false });
     expect(write).toHaveBeenCalledTimes(1);
     expect(result.errors.size).toBe(0);
-    expect(provider.getModels().map((model) => model.id)).toEqual([entry.id]);
+    expect(ids(provider)).toEqual([entry.id]);
   });
+});
+
+describe("retirement follows the vendor's own answer", () => {
+  const added = { ...entry, id: "new-model" };
+  const fallbackRow = (e: Entry) => { const { vision: _v, pricing: _p, ...rest } = e; return rest as Entry; };
+
   it.each([
-    ["empty", [], /empty/],
-    ["partial", [{ ...entry, id: "new-model" }], /missing previously known/],
-    ["malformed alongside known", [entry, { id: "bad" }], /malformed/],
-    ["duplicate IDs", [entry, entry], /duplicate/],
-  ])("rejects a live %s response without persisting it", async (_case, data, error) => {
+    ["empty", [], [entry.id]],
+    ["partial", [added], [entry.id, added.id]],
+    ["unreadable row alongside known", [entry, { id: "bad" }], [entry.id]],
+    ["fallback list", [fallbackRow(added)], [entry.id, added.id]],
+  ])("a background %s answer never shrinks the same key's catalog", async (_case, data, expected) => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data })));
-    const p = await refuselessProvider();
-    const stored = { models: catalogModels([entry]), checkedAt: 1 };
-    const publish = vi.fn<Parameters<NonNullable<typeof p.refreshModels>>[0]["publish"]>(async (pub) => {
-      pub.update?.();
-      return true;
-    });
-    await expect(p.refreshModels!({
-      stored,
-      allowNetwork: true,
-      credential: { type: "api_key", key: "test-value" },
-      signal: new AbortController().signal,
-      publish,
-    })).rejects.toThrow(error);
-    expect(p.getModels()).toEqual(stored.models);
-    expect(publish.mock.calls.every(([pub]) => !pub.persist)).toBe(true);
+    const { provider, models, state, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh()).errors.size).toBe(0);
+    expect(ids(provider)).toEqual(expected);
+    expect(state.stored.models.map(({ id }: any) => id)).toEqual(expected);
+    expect(changes).toEqual([]);
   });
-  async function forcedRefreshFixture() {
-    const provider = await refuselessProvider();
-    const write = vi.fn().mockResolvedValue(undefined);
-    const stored = { models: catalogModels([entry]), checkedAt: 1 };
-    const models = createModels({
-      credentials: {
-        read: async () => ({ type: "api_key", key: "test-value" }),
-        list: async () => [], modify: vi.fn(), delete: vi.fn(),
-      },
-      modelsStore: { read: async () => stored, write, delete: vi.fn() },
-    });
-    models.setProvider(provider);
-    return { provider, write, stored, force: () => models.refresh({ force: true }) };
-  }
-  it("persists and selects a smaller well-formed catalog on explicit force", async () => {
-    const { provider, force, write } = await forcedRefreshFixture();
-    const remaining = { ...entry, id: "remaining" };
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [remaining] })));
-    expect((await force()).errors.size).toBe(0);
-    expect(provider.getModels()).toEqual(catalogModels([remaining]));
-    expect(write).toHaveBeenCalledExactlyOnceWith("refuseless", {
-      models: catalogModels([remaining]), checkedAt: expect.any(Number),
-    }, expect.anything());
+
+  it("rejects duplicate IDs without persisting", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [entry, entry] })));
+    const { provider, models, write } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh()).errors.get("refuseless")?.message).toMatch(/duplicate/);
+    expect(ids(provider)).toEqual([entry.id]);
+    expect(write).not.toHaveBeenCalled();
   });
+
+  it("a forced live answer replaces the list exactly and names what was removed", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [added] })));
+    const { provider, models, state, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    expect(provider.getModels()).toEqual(catalogModels([added]));
+    expect(state.stored.etag).toBe(catalogScope(keyA));
+    expect(changes).toEqual([{ removed: [entry.id], added: [added.id], unreadable: [], unidentified: 0, fallback: false, count: 1 }]);
+    expect(changeText(changes[0])).toContain(`Removed (no longer offered to this key): ${entry.id}`);
+  });
+
+  it("a forced live empty catalog retires the last model", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [] })));
+    const { provider, models, state, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    expect(ids(provider)).toEqual([]);
+    expect(state.stored.models).toEqual([]);
+    expect(changes[0].removed).toEqual([entry.id]);
+    // The retirement survives restart for this key.
+    const next = await runtime({ key: keyA, stored: state.stored });
+    await next.models.refresh({ allowNetwork: false });
+    expect(ids(next.provider)).toEqual([]);
+  });
+
+  it("a forced fallback answer removes nothing and keeps known details", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [fallbackRow(entry), fallbackRow(added)] })));
+    const { provider, models, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry, bOnly]) });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    expect(ids(provider)).toEqual([entry.id, bOnly.id, added.id]);
+    expect(provider.getModels()[0]).toEqual(catalogModels([entry])[0]);
+    expect(changes[0]).toMatchObject({ removed: [], fallback: true });
+    expect(changeText(changes[0])).toContain("fallback list");
+  });
+
+  it("a forced answer with an unreadable listed row keeps that model's last known row", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [{ ...entry, context_length: "big" }] })));
+    const { provider, models, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry, bOnly]) });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    expect(provider.getModels()).toEqual(catalogModels([entry]));
+    expect(changes[0]).toMatchObject({ removed: [bOnly.id], unreadable: [entry.id] });
+  });
+
   it.each([
     ["transport error", () => Promise.reject(new Error("offline"))],
-    ["503 with a valid-looking smaller list", () => Promise.resolve(response({ data: [{ ...entry, id: "remaining" }] }, 503))],
-    ["invalid row alongside a valid row", () => Promise.resolve(response({ data: [{ ...entry, id: "remaining" }, { id: "bad" }] }))],
-    ["empty list", () => Promise.resolve(response({ data: [] }))],
-  ] as const)("retains the last good catalog on forced %s", async (_case, fetch) => {
-    const { provider, force, write, stored } = await forcedRefreshFixture();
+    ["503 with a valid-looking smaller list", () => Promise.resolve(response({ data: [added] }, 503))],
+    ["missing data array", () => Promise.resolve(response({ object: "list" }))],
+  ] as const)("a forced %s keeps the last good catalog", async (_case, fetch) => {
     vi.stubGlobal("fetch", vi.fn(fetch));
-    expect((await force()).errors.has("refuseless")).toBe(true);
-    expect(provider.getModels()).toEqual(stored.models);
+    const { provider, models, write, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh({ force: true })).errors.has("refuseless")).toBe(true);
+    expect(ids(provider)).toEqual([entry.id]);
     expect(write).not.toHaveBeenCalled();
+    expect(changes).toEqual([]);
   });
-  it("retains models when a forced replacement cannot be persisted", async () => {
-    const { provider, force, write, stored } = await forcedRefreshFixture();
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [{ ...entry, id: "remaining" }] })));
-    write.mockRejectedValue(Object.assign(new Error("read-only store"), { code: "EROFS" }));
-    expect((await force()).errors.get("refuseless")?.message).toBe("read-only store");
-    expect(provider.getModels()).toEqual(stored.models);
-  });
-  it("retains restored models after a thrown fetch, then publishes a complete expansion", async () => {
-    const p = await refuselessProvider();
-    const stored = { models: catalogModels([entry]), checkedAt: 1 };
-    const write = vi.fn().mockResolvedValue(undefined);
-    const models = createModels({
-      credentials: {
-        read: async () => ({ type: "api_key", key: "test-value" }),
-        list: async () => [], modify: vi.fn(), delete: vi.fn(),
-      },
-      modelsStore: { read: async () => stored, write, delete: vi.fn() },
-    });
-    models.setProvider(p);
-    const fetch = vi.fn().mockRejectedValue(new Error("offline"));
-    vi.stubGlobal("fetch", fetch);
-    const failed = await models.refresh();
-    expect(failed.errors.get("refuseless")?.message).toBe("offline");
-    expect(p.getModels()).toEqual(stored.models);
-    expect(write).not.toHaveBeenCalled();
 
-    const added = { ...entry, id: "new-model" };
-    fetch.mockResolvedValue(response({ data: [entry, added] }));
-    const recovered = await models.refresh();
-    expect(recovered.errors.size).toBe(0);
-    expect(p.getModels()).toEqual(catalogModels([entry, added]));
-    expect(write).toHaveBeenCalledExactlyOnceWith("refuseless", {
-      models: catalogModels([entry, added]), checkedAt: expect.any(Number),
-    }, expect.anything());
+  it("a forced replacement that cannot be persisted changes nothing", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [added] })));
+    const { provider, models, write } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    write.mockRejectedValue(Object.assign(new Error("read-only store"), { code: "EROFS" }));
+    expect((await models.refresh({ force: true })).errors.get("refuseless")?.message).toBe("read-only store");
+    expect(ids(provider)).toEqual([entry.id]);
+  });
+
+  it("keeps a model that newly offers Pi-compatible levels and ignores unknown ones", async () => {
+    const m = catalogModels([{ ...entry, reasoning_efforts: ["off", "low", "medium", "high", "max", "ultra"] }])[0];
+    expect(getSupportedThinkingLevels(m)).toEqual(["off", "low", "medium", "high", "max"]);
+    expect(clampThinkingLevel(m, "xhigh")).toBe("max");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [{ ...entry, reasoning_efforts: ["low", "xhigh", "ultra"] }] })));
+    const { provider, models } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    expect(getSupportedThinkingLevels(provider.getModels()[0])).toEqual(["low", "xhigh"]);
+  });
+});
+
+describe("review findings", () => {
+  it("hides another key's catalog from availability even before or without a refresh", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [entry] })));
+    const { models, state } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    await models.refresh({ allowNetwork: false });
+    expect((await models.getAvailable("refuseless")).map(({ id }) => id)).toEqual([entry.id]);
+    state.key = keyB; // e.g. auth.json edited outside Pi, or a runtime --api-key
+    expect(await models.getAvailable("refuseless")).toEqual([]);
+  });
+
+  it("fails closed when the store cannot be read during a credential change", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    const { models, state } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    await models.refresh({ allowNetwork: false });
+    state.key = keyB;
+    state.stored = undefined;
+    const broken = createModels({
+      credentials: { read: async () => ({ type: "api_key", key: keyB }), list: async () => [], modify: vi.fn(), delete: vi.fn() },
+      modelsStore: { read: async () => { throw new SyntaxError("Unexpected token"); }, write: vi.fn(), delete: vi.fn() },
+    });
+    const provider = (models as any).getProvider("refuseless");
+    broken.setProvider(provider);
+    expect((await broken.refresh({ allowNetwork: false })).errors.size).toBe(1);
+    expect(await broken.getAvailable("refuseless")).toEqual([]);
+  });
+
+  it("adopts a newer answer stored by another process, so a forced retirement is not undone", async () => {
+    const fetch = vi.fn().mockResolvedValue(response({ data: [entry, bOnly] }));
+    vi.stubGlobal("fetch", fetch);
+    const { provider, models, state, write } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    await models.refresh();
+    expect(ids(provider)).toEqual([entry.id, bOnly.id]);
+    write.mockClear();
+    // Another Pi process forced a retirement to an empty catalog after our last answer.
+    state.stored = scoped(keyA, [], Date.now() + 1000);
+    fetch.mockResolvedValue(response({ data: [] }));
+    expect((await models.refresh()).errors.size).toBe(0);
+    expect(ids(provider)).toEqual([]);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("an older snapshot never rolls back newer rows held in memory on a read-only store", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [{ ...entry, context_length: 2048 }] })));
+    const { provider, models, write } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    write.mockRejectedValue(Object.assign(new Error("permission denied"), { code: "EACCES" }));
+    expect((await models.refresh()).errors.size).toBe(0);
+    expect(provider.getModels()[0].contextWindow).toBe(2048);
+    await models.refresh({ allowNetwork: false });
+    expect(provider.getModels()[0].contextWindow).toBe(2048);
+  });
+
+  it.each([
+    ["a blank ID", { ...entry, id: "   " }],
+    ["no ID", { ...entry, id: undefined as any }],
+  ])("a forced answer with %s removes nothing and says so", async (_case, row) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [bOnly, row] })));
+    const { provider, models, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    expect(ids(provider)).toEqual([entry.id, bOnly.id]);
+    expect(changes[0]).toMatchObject({ removed: [], unidentified: 1, fallback: false });
+    expect(changeText(changes[0])).toContain("no usable model ID, so nothing was removed");
+  });
+
+  it("a malformed vision value is an unreadable row, not the fallback marker, and never enables images", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [bOnly, { ...entry, id: "odd", vision: "false" }] })));
+    const { provider, models, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry]) });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    expect(ids(provider)).toEqual([bOnly.id]);
+    expect(changes[0]).toMatchObject({ removed: [entry.id], unreadable: ["odd"], fallback: false });
+    expect(catalogModels([{ ...entry, vision: undefined }])[0].input).toEqual(["text"]);
+  });
+
+  it("an unidentified row blocks retirement but does not discard valid updates", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [{ ...entry, context_length: 2048 }, null] })));
+    const { provider, models, state, changes } = await runtime({ key: keyA, stored: scoped(keyA, [entry, bOnly]) });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    expect(provider.getModels().map((m) => [m.id, m.contextWindow])).toEqual([[entry.id, 2048], [bOnly.id, 1048576]]);
+    expect(state.stored.models[0].contextWindow).toBe(2048);
+    expect(changes[0]).toMatchObject({ removed: [], unidentified: 1, fallback: false });
+  });
+
+  it("keeps a model's known output limit when a later row's limit is malformed", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ data: [{ ...entry, max_output_tokens: null }] })));
+    const { provider, models } = await runtime({ key: keyA, stored: scoped(keyA, [{ ...entry, max_output_tokens: 32768 }]) });
+    expect((await models.refresh({ force: true })).errors.size).toBe(0);
+    expect(provider.getModels()[0].maxTokens).toBe(32768);
   });
 });

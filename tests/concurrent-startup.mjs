@@ -15,7 +15,8 @@ const agentDir = join(dir, 'agent');
 await mkdir(agentDir);
 await writeFile(join(agentDir, 'auth.json'), JSON.stringify({ refuseless: { type: 'api_key', key: 'fixture-key' } }), { mode: 0o600 });
 const id = 'deepseek-v4.1-flash-fast';
-const model = { id, abliterated: false, context_length: 1048576 };
+// `vision` is always present in live rows; its absence marks the vendor's fallback list.
+const model = { id, abliterated: false, vision: false, context_length: 1048576 };
 const other = { ...model, id: 'another-model' };
 const store = join(agentDir, 'models-store.json');
 const preload = join(dir, 'loopback.mjs');
@@ -149,7 +150,8 @@ try {
   assert.equal(await readFile(store, 'utf8'), original, 'failed forced refresh changed the store');
   scenario = 'retired';
   const forced = await start([], '/refuseless refresh');
-  assert(forced.ok && forced.notification === 'info', JSON.stringify(forced));
+  // Removal is named on screen as a warning.
+  assert(forced.ok && forced.notification === 'warning', JSON.stringify(forced));
   assert.deepEqual(JSON.parse(await readFile(store, 'utf8')).refuseless.models.map((m) => m.id), [other.id]);
   const restarted = await start(['--offline'], undefined, other.id);
   assert(restarted.ok, JSON.stringify(restarted));

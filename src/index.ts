@@ -2,12 +2,13 @@ import type {
   ExtensionAPI,
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
-import { refuselessProvider } from "./provider.ts";
+import { refuselessProvider, type CatalogChange } from "./provider.ts";
 import { CreditsReader, creditsText, estimateHold } from "./credits.ts";
 import { registerThinking } from "./thinking.ts";
 
 export default async function refuseless(pi: ExtensionAPI) {
-  pi.registerProvider(await refuselessProvider());
+  let forcedChange: CatalogChange | undefined;
+  pi.registerProvider(await refuselessProvider((change) => { forcedChange = change; }));
   registerThinking(pi);
   const credits = new CreditsReader();
   let currentKey: string | undefined;
@@ -57,6 +58,30 @@ export default async function refuseless(pi: ExtensionAPI) {
     await refresh(ctx);
   });
   let warned = false;
+  let forcing: Promise<void> = Promise.resolve();
+  async function forceRefresh(ctx: ExtensionContext) {
+    if (process.env.PI_OFFLINE !== undefined) {
+      ctx.ui.notify("Refuseless: catalog refresh requires an online session.", "warning");
+      return;
+    }
+    forcedChange = undefined;
+    const result = await ctx.modelRegistry.refresh({
+      providers: ["refuseless"], force: true, signal: ctx.signal,
+    });
+    if (result.aborted) return;
+    const error = result.errors.get("refuseless");
+    // Set by the provider callback during the awaited refresh.
+    const change = forcedChange as CatalogChange | undefined;
+    // A JSON parse error can come from Pi's credential file and quote its contents.
+    const reason = error && (error.name === "SyntaxError" ? "Pi could not parse a stored file." : error.message);
+    if (change) {
+      // Applied: report what changed, even if Pi failed a later step (e.g. its availability check).
+      const after = error ? `\nPi then reported an error: ${reason}` : "";
+      ctx.ui.notify(changeText(change) + after, change.removed.length || error ? "warning" : "info");
+    } else if (error) ctx.ui.notify(`Refuseless catalog unchanged: ${reason}`, "error");
+    // No change record means Pi superseded this refresh before it was applied.
+    else ctx.ui.notify("Refuseless catalog refresh was superseded by another refresh and not applied; run /refuseless refresh again.", "warning");
+  }
   pi.registerCommand("refuseless", {
     description: "Show Refuseless credits and prices; /refuseless refresh replaces the model catalog",
     async handler(args, ctx) {
@@ -72,18 +97,10 @@ export default async function refuseless(pi: ExtensionAPI) {
         return;
       }
       if (args.trim() === "refresh") {
-        if (process.env.PI_OFFLINE !== undefined) {
-          ctx.ui.notify("Refuseless: catalog refresh requires an online session.", "warning");
-          return;
-        }
-        const result = await ctx.modelRegistry.refresh({
-          providers: ["refuseless"], force: true, signal: ctx.signal,
-        });
-        if (result.aborted) return;
-        const error = result.errors.get("refuseless");
-        if (error) ctx.ui.notify(`Refuseless catalog unchanged: ${error.message}`, "error");
-        else ctx.ui.notify("Refuseless model catalog refreshed.", "info");
-        return;
+        // One forced refresh at a time, so each command reports its own result.
+        const run = forcing.then(() => forceRefresh(ctx));
+        forcing = run.catch(() => {});
+        return run;
       }
       if (key !== currentKey) {
         credits.clear();
@@ -135,4 +152,18 @@ export default async function refuseless(pi: ExtensionAPI) {
       );
     }
   });
+}
+
+/** What a forced refresh did, named on screen so no model disappears silently. */
+export function changeText(change: CatalogChange): string {
+  const lines = [`Refuseless model catalog refreshed: ${change.count} model${change.count === 1 ? "" : "s"}.`];
+  if (change.removed.length) lines.push(`Removed (no longer offered to this key): ${change.removed.join(", ")}`);
+  if (change.added.length) lines.push(`Added: ${change.added.join(", ")}`);
+  if (change.fallback)
+    lines.push("Refuseless answered with its fallback list (its billing service is unreachable), so nothing was removed and known models kept their details.");
+  if (change.unidentified)
+    lines.push(`${change.unidentified} listed row${change.unidentified === 1 ? " has" : "s have"} no usable model ID, so nothing was removed.`);
+  if (change.unreadable.length)
+    lines.push(`Listed but unreadable by this version (last known details kept where available): ${change.unreadable.join(", ")}`);
+  return lines.join("\n");
 }

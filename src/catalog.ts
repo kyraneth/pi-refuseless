@@ -10,6 +10,7 @@ export type Entry = {
   abliterated: boolean;
   vision?: boolean;
   context_length?: number;
+  max_output_tokens?: number;
   reasoning_efforts?: string[];
   reasoning_default?: string;
   pricing?: Rates & {
@@ -62,22 +63,28 @@ export function displayName(id: string, abliterated: boolean): string {
       .join(" ") + (abliterated ? " (refusal-removed weights)" : "")
   );
 }
+/** A usable model ID: a nonblank string without surrounding whitespace. */
+export function validId(id: unknown): id is string {
+  return typeof id === "string" && id.length > 0 && id.trim() === id;
+}
 function validEntry(e: Entry): boolean {
   if (
     !e ||
-    typeof e.id !== "string" ||
-    !e.id ||
+    !validId(e.id) ||
+    (e.vision !== undefined && typeof e.vision !== "boolean") ||
+    // A present limit must be usable; only an absent one takes the documented fallback.
+    (e.max_output_tokens !== undefined &&
+      !(Number.isInteger(e.max_output_tokens) && e.max_output_tokens > 0)) ||
     !Number.isInteger(e.context_length) ||
     e.context_length! <= 0 ||
     typeof e.abliterated !== "boolean"
   )
     return false;
+  // A level outside Pi's vocabulary is ignored below, not a reason to hide the model.
   if (
     e.reasoning_efforts !== undefined &&
     (!Array.isArray(e.reasoning_efforts) ||
-      !e.reasoning_efforts.every((v) =>
-        ["off", "low", "high", "max"].includes(v),
-      ))
+      !e.reasoning_efforts.every((v) => typeof v === "string"))
   )
     return false;
   const rates = (r: Rates) =>
@@ -98,14 +105,14 @@ export function catalogModels(entries: Entry[]): RefuselessModel[] {
     throw new Error("Refuseless catalog response has no data array.");
   // An incomplete/new model must not hide the rest of an account's valid catalog.
   return entries.filter(validEntry).map((e) => {
-    const offered = new Set(e.reasoning_efforts ?? []);
+    // Every vendor-offered level Pi can express is mapped to itself; the rest stay null.
+    const offered = new Set<string>(
+      (e.reasoning_efforts ?? []).filter((v) =>
+        (LEVELS as readonly string[]).includes(v),
+      ),
+    );
     const thinkingLevelMap = Object.fromEntries(
-      LEVELS.map((level) => [
-        level,
-        offered.has(level) && ["off", "low", "high", "max"].includes(level)
-          ? level
-          : null,
-      ]),
+      LEVELS.map((level) => [level, offered.has(level) ? level : null]),
     ) as ThinkingLevelMap;
     const cost = costRates(e.pricing);
     if (e.pricing?.long_context)
@@ -123,16 +130,20 @@ export function catalogModels(entries: Entry[]): RefuselessModel[] {
       id: e.id,
       name: displayName(e.id, e.abliterated),
       abliterated: e.abliterated,
-      input: e.vision ? ["text", "image"] : ["text"],
+      input: e.vision === true ? ["text", "image"] : ["text"],
       contextWindow: e.context_length!,
       cost,
-      // Refuseless's official Pi example: https://docs.refuseless.com/sdks.md.
-      // Catalog omits output limits. Live probes only found a gateway validation ceiling of 1,000,000,
-      // NOT a checkpoint output limit; do not advertise that as model capacity.
-      maxTokens: Math.min(131_072, e.context_length!),
-      maxTokensSource:
-        "Documented fallback: docs.refuseless.com/sdks.md Pi example (131072), not a measured checkpoint limit",
-      reasoning: [...offered].some((x) => ["low", "high", "max"].includes(x)),
+      // docs.refuseless.com/api/models.md: `max_output_tokens` is the per-model limit the
+      // gateway enforces ("Read it from the API rather than hard-coding it"). Only when a
+      // row omits it, use the official Pi example's value (docs.refuseless.com/sdks.md).
+      ...(e.max_output_tokens !== undefined
+        ? { maxTokens: e.max_output_tokens!, maxTokensSource: "Catalog max_output_tokens" }
+        : {
+            maxTokens: Math.min(131_072, e.context_length!),
+            maxTokensSource:
+              "Documented fallback: catalog omitted max_output_tokens; docs.refuseless.com/sdks.md Pi example (131072)",
+          }),
+      reasoning: [...offered].some((x) => x !== "off"),
       thinkingLevelMap,
       ...(offered.has(e.reasoning_default ?? "")
         ? { reasoningDefault: e.reasoning_default as ModelThinkingLevel }

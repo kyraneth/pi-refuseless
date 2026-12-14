@@ -1,5 +1,5 @@
 export const BASE_URL = "https://api.refuseless.com/v1";
-export const USER_AGENT = "pi-refuseless/0.1.2";
+export const USER_AGENT = "pi-refuseless/0.1.3";
 
 export function errorText(
   status: number,

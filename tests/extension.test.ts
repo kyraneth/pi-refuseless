@@ -150,3 +150,61 @@ it("logout clears footer and known balance before the next request", async () =>
   });
   expect(h.ctx.ui.notify).not.toHaveBeenCalled();
 });
+it("overlapping /refuseless refresh commands each report their own result", async () => {
+  const { createModels } = await import("@earendil-works/pi-ai");
+  const { catalogScope } = await import("../src/provider.ts");
+  const h = harness();
+  await extension(h.pi as any);
+  vi.stubEnv("PI_OFFLINE", undefined);
+  const provider = h.pi.registerProvider.mock.calls[0][0];
+  const row = (id: string) => ({ id, abliterated: false, vision: false, context_length: 1024 });
+  let stored: any = { models: catalogModels([row("old")]), checkedAt: 1, etag: catalogScope("test-value") };
+  const models = createModels({
+    credentials: { read: async () => ({ type: "api_key", key: "test-value" }), list: async () => [], modify: vi.fn(), delete: vi.fn() },
+    modelsStore: { read: async () => structuredClone(stored), write: async (_: string, v: any) => { stored = structuredClone(v); }, delete: vi.fn() },
+  });
+  models.setProvider(provider);
+  h.ctx.modelRegistry.refresh = (o: any) => models.refresh(o);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const answers = [[] as any[], [row("new")]];
+  vi.stubGlobal("fetch", vi.fn(async () => {
+    const data = answers.shift();
+    if (data?.length === 0) await held;
+    return new Response(JSON.stringify({ data }), { status: 200 });
+  }));
+  const first = h.commands.refuseless.handler("refresh", h.ctx);
+  const second = h.commands.refuseless.handler("refresh", h.ctx);
+  release();
+  await Promise.all([first, second]);
+  const notes = h.ctx.ui.notify.mock.calls.map(([m]: [string]) => m);
+  expect(notes[0]).toContain("Removed (no longer offered to this key): old");
+  expect(notes[1]).toContain("Added: new");
+  expect(notes[1]).not.toContain("Removed");
+});
+it("reports an applied retirement even when Pi fails a later step, without quoting file contents", async () => {
+  const { createModels } = await import("@earendil-works/pi-ai");
+  const { catalogScope } = await import("../src/provider.ts");
+  const h = harness();
+  await extension(h.pi as any);
+  vi.stubEnv("PI_OFFLINE", undefined);
+  const row = (id: string) => ({ id, abliterated: false, vision: false, context_length: 1024 });
+  let stored: any = { models: catalogModels([row("old")]), checkedAt: 1, etag: catalogScope("test-value") };
+  const models = createModels({
+    credentials: { read: async () => ({ type: "api_key", key: "test-value" }), list: async () => [], modify: vi.fn(), delete: vi.fn() },
+    modelsStore: { read: async () => structuredClone(stored), write: async (_: string, v: any) => { stored = structuredClone(v); }, delete: vi.fn() },
+  });
+  models.setProvider(h.pi.registerProvider.mock.calls[0][0]);
+  // Pi 1.10 adds availability-check errors to the result after publication.
+  h.ctx.modelRegistry.refresh = async (o: any) => ({
+    ...(await models.refresh(o)),
+    errors: new Map([["refuseless", new SyntaxError('Unexpected token in JSON: "placeholder-secret"')]]),
+  });
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ data: [] }), { status: 200 })));
+  await h.commands.refuseless.handler("refresh", h.ctx);
+  const [message, kind] = h.ctx.ui.notify.mock.calls[0];
+  expect(message).toContain("Removed (no longer offered to this key): old");
+  expect(message).not.toContain("placeholder-secret");
+  expect(kind).toBe("warning");
+  expect(stored.models).toEqual([]);
+});
