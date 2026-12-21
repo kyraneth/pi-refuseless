@@ -3,7 +3,7 @@ import { normalizeContext } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/compat";
 import { assertTetherPrompt } from "pi-tether-core/description";
 import { catalogModels } from "../src/catalog.ts";
-import { refuselessProvider } from "../src/provider.ts";
+import { withRetryAfter } from "../src/retry.ts";
 const model = catalogModels([
   {
     id: "test",
@@ -62,7 +62,7 @@ it("sends the declared, unchanged Pi system prompt in the native API request", a
     systemPrompt: original,
     messages: [{ role: "user", content: "OK", timestamp: 0 }],
   });
-  const provider = await refuselessProvider();
+  const provider = withRetryAfter(openAICompletionsApi());
   let instructions: Array<{ role: string; content: string }> = [];
   const result = await provider.streamSimple(model, fixture, {
     apiKey: "test-value",
@@ -106,6 +106,22 @@ it("delegated native adapter sends explicit off, clamps duplicates, and accounts
     );
   }
 });
+it("retains observed tokens but never journals Pi's zero estimate for an unpriced model", async () => {
+  const [unpriced] = catalogModels([{ id: "unpriced", abliterated: false, context_length: 4096 }]);
+  const finish = vi.fn();
+  const api = withRetryAfter(openAICompletionsApi(), () => ({
+    beginRequest: () => ({ sourceRequestRef: "test", run: fn => fn(), record() {}, finish }),
+  }));
+  const result = await api.streamSimple(unpriced, context, {
+    apiKey: "test-value", fetch: async () => success(),
+  }).result();
+  expect(result.usage).toMatchObject({
+    input: 6, output: 2, cacheRead: 4,
+    cost: { basis: "unavailable", input: null, output: null, cacheRead: null, cacheWrite: null, total: null },
+  });
+  expect(finish.mock.calls[0][0].response.usage).toEqual(result.usage);
+});
+
 it("native SSE error preserves insufficient_credits instead of treating it as success", async () => {
   const stream = openAICompletionsApi().streamSimple(model, context, {
     apiKey: "test-value",

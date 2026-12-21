@@ -1,4 +1,5 @@
 import {
+  type ModelThinkingLevel,
   clampThinkingLevel,
   getSupportedThinkingLevels,
 } from "@earendil-works/pi-ai";
@@ -31,11 +32,13 @@ function cliLevelWasSet(): boolean {
       /:(off|minimal|low|medium|high|xhigh|max)(,|$)/.test(a),
   );
 }
-export function registerThinking(pi: ExtensionAPI) {
+export function registerThinking(pi: ExtensionAPI, liveDefault?: (id: string) => ModelThinkingLevel | undefined) {
   pi.on("session_start", (event, ctx) => {
     if (event.reason !== "startup" && event.reason !== "new") return;
     const m = ctx.model as RefuselessModel | undefined;
-    if (m?.provider !== "refuseless" || !m.reasoningDefault) return;
+    if (m?.provider !== "refuseless") return;
+    const level = liveDefault?.(m.id) ?? m.reasoningDefault;
+    if (!level) return;
     const branch = ctx.sessionManager.getBranch();
     // Pi appends one implicit thinking entry even for a fresh session. Additional entries
     // represent a later selection, including branches that have not sent a message yet.
@@ -45,16 +48,13 @@ export function registerThinking(pi: ExtensionAPI) {
     )
       return;
     if (cliLevelWasSet() || hasConfiguredLevel(pi, ctx)) return;
-    pi.setThinkingLevel(m.reasoningDefault);
+    pi.setThinkingLevel(level);
   });
   pi.on("model_select", (event, ctx) => {
     const m = event.model as RefuselessModel;
-    if (
-      event.source === "restore" ||
-      m.provider !== "refuseless" ||
-      !m.reasoningDefault
-    )
-      return;
+    if (event.source === "restore" || m.provider !== "refuseless") return;
+    const level = liveDefault?.(m.id) ?? m.reasoningDefault;
+    if (!level) return;
     if (
       event.previousModel &&
       getSupportedThinkingLevels(event.previousModel).some((l) => l !== "off")
@@ -65,6 +65,6 @@ export function registerThinking(pi: ExtensionAPI) {
       !event.previousModel ||
       pi.getThinkingLevel() === clampThinkingLevel(m, "off")
     )
-      pi.setThinkingLevel(m.reasoningDefault);
+      pi.setThinkingLevel(level);
   });
 }

@@ -1,44 +1,63 @@
+import { createRequire } from "node:module";
+import { knownCode, meaningOf } from "./errors.ts";
+
 export const BASE_URL = "https://api.refuseless.com/v1";
-export const USER_AGENT = "pi-refuseless/0.1.3";
+// Read from the shipped package.json so the header can never lag a release (it said 0.1.3 until 0.2.0).
+export const USER_AGENT = `pi-refuseless/${(createRequire(import.meta.url)("../package.json") as { version: string }).version}`;
 
 export function errorText(
   status: number,
   code: string,
   message: string,
 ): string {
-  const help =
-    status === 401
-      ? " Check your key with /login → Refuseless API key."
-      : status === 402 || code === "insufficient_credits"
-        ? " Top up at https://refuseless.com and check /refuseless."
-        : status === 429
-          ? " Rate-limited; allow the server's retry-after interval before trying again."
-          : status === 403
-            ? " Gateway/WAF denied the request; check API access and User-Agent."
-            : status >= 500
-              ? " Refuseless is temporarily unavailable; retry after service recovery."
-              : "";
-  return `Refuseless HTTP ${status} ${code}: ${message}${help}`;
+  const help = meaningOf(status, code).help;
+  return `Refuseless HTTP ${status} ${code}: ${message}${help ? ` ${help}` : ""}`;
 }
 
-export async function getJson(
+/** A Refuseless HTTP error: sanitized code and status, never the server's prose. */
+export class ApiError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+export function getJson(
   path: string,
   key: string,
   signal?: AbortSignal,
-  baseUrl = BASE_URL,
 ): Promise<unknown> {
-  const response = await fetch(`${baseUrl}${path}`, {
-    headers: { authorization: `Bearer ${key}`, "User-Agent": USER_AGENT },
+  return requestJson(path, key, undefined, signal);
+}
+
+/** A free metadata POST (e.g. /messages/count_tokens), with getJson's sanitized errors. */
+export function postJson(path: string, key: string, body: unknown, signal?: AbortSignal): Promise<unknown> {
+  return requestJson(path, key, body, signal);
+}
+
+async function requestJson(
+  path: string,
+  key: string,
+  payload: unknown,
+  signal: AbortSignal | undefined,
+): Promise<unknown> {
+  const response = await fetch(`${BASE_URL}${path}`, {
+    redirect: "error",
+    ...(payload === undefined ? {} : { method: "POST", body: JSON.stringify(payload) }),
+    headers: {
+      authorization: `Bearer ${key}`,
+      "User-Agent": USER_AGENT,
+      ...(payload === undefined ? {} : { "content-type": "application/json" }),
+    },
     signal,
   });
   const body = await response.json().catch(() => undefined);
   if (!response.ok) {
     // Do not echo arbitrary server messages: an auth gateway could echo credentials.
-    const code =
-      typeof body?.error?.code === "string"
-        ? body.error.code.replace(/[^a-z0-9_-]/gi, "")
-        : "request_failed";
-    throw new Error(
+    const code = knownCode(body?.error?.code) ?? "request_failed";
+    throw new ApiError(
+      response.status,
+      code,
       errorText(
         response.status,
         code,

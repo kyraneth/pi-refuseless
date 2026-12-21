@@ -1,6 +1,6 @@
 {
   "name": "pi-refuseless-tether",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "description": "Use your Refuseless API key in Pi through the Refuseless API; Pi runs your tools and keeps your history, with Pi's exact system prompt.",
   "piTether": {
     "prompt": "exact",
@@ -24,7 +24,7 @@
     "url": "https://github.com/kyraneth/pi-refuseless.git"
   },
   "engines": {
-    "node": ">=22"
+    "node": "^22.12.0 || >=24.0.0"
   },
   "main": "src/index.ts",
   "pi": {
@@ -40,14 +40,13 @@
     "LICENSE"
   ],
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*"
+    "@earendil-works/pi-ai": ">=1.10.0",
+    "@earendil-works/pi-coding-agent": ">=1.10.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
     "@types/node": "26.6.2",
-    "pi-tether-core": "0.1.4",
     "typescript": "5.9.3",
     "vitest": "3.2.7"
   },
@@ -59,5 +58,8 @@
   "homepage": "https://github.com/kyraneth/pi-refuseless#readme",
   "bugs": {
     "url": "https://github.com/kyraneth/pi-refuseless/issues"
+  },
+  "dependencies": {
+    "pi-tether-core": "0.1.6"
   }
 }

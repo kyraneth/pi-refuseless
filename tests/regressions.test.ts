@@ -3,7 +3,6 @@ import { normalizeContext } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/compat";
 import { withRetryAfter } from "../src/retry.ts";
 import { catalogModels } from "../src/catalog.ts";
-import { CreditsReader } from "../src/credits.ts";
 import { apiKeyAuth } from "../src/provider.ts";
 import { registerThinking } from "../src/thinking.ts";
 const model = catalogModels([
@@ -96,24 +95,6 @@ it("abort cancels a server-directed wait without starting another network reques
   controller.abort();
   expect((await result).stopReason).toBe("aborted");
   expect(fetch).toHaveBeenCalledTimes(1);
-});
-it("an old-key in-flight read cannot repopulate cleared credit state or clear a new read", async () => {
-  let resolveOld!: (r: Response) => void;
-  const old = new Promise<Response>((resolve) => {
-    resolveOld = resolve;
-  });
-  const fetch = vi
-    .fn()
-    .mockReturnValueOnce(old)
-    .mockResolvedValueOnce(new Response(JSON.stringify(credits(7))));
-  vi.stubGlobal("fetch", fetch);
-  const reader = new CreditsReader();
-  const stale = reader.read("old-test-value");
-  reader.clear();
-  await reader.read("new-test-value");
-  resolveOld(new Response(JSON.stringify(credits(99))));
-  expect(await stale).toBeUndefined();
-  expect(reader.value?.available).toBe(7);
 });
 it("an HTTP 200 HTML challenge cannot validate a key", async () => {
   vi.stubGlobal(

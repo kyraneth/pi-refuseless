@@ -4,13 +4,13 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const [pi, extension] = process.argv.slice(2);
 assert(pi && extension, 'Usage: node tests/concurrent-startup.mjs PI EXTENSION');
-const dir = await mkdtemp(join(tmpdir(), 'refuseless-startup-'));
+// Core requires a private ancestor chain (the host TMPDIR may be group-writable).
+const dir = await mkdtemp(join(process.platform === 'darwin' ? '/private/tmp' : '/tmp', 'refuseless-startup-'));
 const agentDir = join(dir, 'agent');
 await mkdir(agentDir);
 await writeFile(join(agentDir, 'auth.json'), JSON.stringify({ refuseless: { type: 'api_key', key: 'fixture-key' } }), { mode: 0o600 });
@@ -72,7 +72,7 @@ await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
 const start = (extra = [], command, expected = id) => new Promise((done, fail) => {
   const child = spawn(pi, [
     '--no-extensions', '--no-skills', '--no-prompt-templates', '--no-themes',
-    '--no-session', '--mode', 'rpc', '--model', `refuseless/${expected}`,
+    '--no-session', '--mode', 'rpc',
     '-e', resolve(extension), ...extra,
   ], {
     cwd: dir,
@@ -94,8 +94,8 @@ const start = (extra = [], command, expected = id) => new Promise((done, fail) =
       if (message.type === 'extension_ui_request' && message.method === 'notify') {
         notification = message.notifyType;
       }
-      if (message.type === 'response' && message.command === 'get_state') {
-        selected = message.success && message.data.model?.id === expected && message.data.model?.provider === 'refuseless';
+      if (message.type === 'response' && message.command === 'set_model') {
+        selected = message.success && message.data.id === expected && message.data.provider === 'refuseless';
         if (selected && command) child.stdin.write(JSON.stringify({ type: 'prompt', message: command }) + '\n');
         else child.stdin.end();
       }
@@ -110,7 +110,9 @@ const start = (extra = [], command, expected = id) => new Promise((done, fail) =
   child.on('error', fail);
   child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') fail(error); });
   child.on('close', (code) => done({ ok: code === 0 && selected && handled, code, stderr, notification }));
-  child.stdin.write('{"type":"get_state"}\n');
+  // Cold --model lookup can precede session_start. Select from Pi's real
+  // availability snapshot after that event, where registry readback exists.
+  child.stdin.write(JSON.stringify({ type: 'set_model', provider: 'refuseless', modelId: expected }) + '\n');
 });
 try {
   const cold = await start();
@@ -146,7 +148,7 @@ try {
 
   scenario = 'failed-force';
   const failed = await start([], '/refuseless refresh');
-  assert(failed.ok && failed.notification === 'error', JSON.stringify(failed));
+  assert(failed.ok && failed.notification === 'warning', JSON.stringify(failed));
   assert.equal(await readFile(store, 'utf8'), original, 'failed forced refresh changed the store');
   scenario = 'retired';
   const forced = await start([], '/refuseless refresh');

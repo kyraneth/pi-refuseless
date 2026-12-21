@@ -5,6 +5,9 @@ import type {
   ModelCost,
 } from "@earendil-works/pi-ai";
 
+import { priceKnown, validDisplayTitle, validModelId, type CatalogCost } from "pi-tether-core/catalog";
+import { BASE_URL } from "./api.ts";
+
 export type Entry = {
   id: string;
   abliterated: boolean;
@@ -23,7 +26,7 @@ type Rates = {
   cached_input_per_m: number;
   output_per_m: number;
 };
-export type RefuselessModel = Model<"openai-completions"> & {
+export type RefuselessModel = Model<"refuseless"> & {
   reasoningDefault?: ModelThinkingLevel;
   abliterated: boolean;
   maxTokensSource: string;
@@ -37,11 +40,11 @@ export const LEVELS = [
   "xhigh",
   "max",
 ] as const;
-export function costRates(r?: Rates): ModelCost {
+function costRates(r: Rates): ModelCost {
   return {
-    input: r?.input_per_m ?? 0,
-    cacheRead: r?.cached_input_per_m ?? 0,
-    output: r?.output_per_m ?? 0,
+    input: r.input_per_m,
+    cacheRead: r.cached_input_per_m,
+    output: r.output_per_m,
     cacheWrite: 0,
   };
 }
@@ -57,25 +60,21 @@ export function displayName(id: string, abliterated: boolean): string {
     words
       .map(
         (w) =>
-          names[w] ??
+          (Object.hasOwn(names, w) ? names[w] : undefined) ??
           (/^v?\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)),
       )
       .join(" ") + (abliterated ? " (refusal-removed weights)" : "")
   );
 }
-/** A usable model ID: a nonblank string without surrounding whitespace. */
-export function validId(id: unknown): id is string {
-  return typeof id === "string" && id.length > 0 && id.trim() === id;
-}
 function validEntry(e: Entry): boolean {
   if (
     !e ||
-    !validId(e.id) ||
+    !validModelId(e.id) ||
     (e.vision !== undefined && typeof e.vision !== "boolean") ||
     // A present limit must be usable; only an absent one takes the documented fallback.
     (e.max_output_tokens !== undefined &&
-      !(Number.isInteger(e.max_output_tokens) && e.max_output_tokens > 0)) ||
-    !Number.isInteger(e.context_length) ||
+      !(Number.isSafeInteger(e.max_output_tokens) && e.max_output_tokens > 0 && e.max_output_tokens <= e.context_length!)) ||
+    !Number.isSafeInteger(e.context_length) ||
     e.context_length! <= 0 ||
     typeof e.abliterated !== "boolean"
   )
@@ -93,18 +92,20 @@ function validEntry(e: Entry): boolean {
       (n) => typeof n === "number" && Number.isFinite(n) && n >= 0,
     );
   if (
-    e.pricing &&
-    ((e.pricing.currency && e.pricing.currency !== "USD") || !rates(e.pricing))
+    e.pricing !== undefined &&
+    (!rates(e.pricing) || (e.pricing.currency !== undefined && e.pricing.currency !== "USD"))
   )
     return false;
   const t = e.pricing?.long_context;
-  return !t || (rates(t) && Number.isInteger(t.threshold) && t.threshold >= 0);
+  return t === undefined || (rates(t) && Number.isSafeInteger(t.threshold) && t.threshold >= 0);
 }
 export function catalogModels(entries: Entry[]): RefuselessModel[] {
   if (!Array.isArray(entries))
     throw new Error("Refuseless catalog response has no data array.");
-  // An incomplete/new model must not hide the rest of an account's valid catalog.
-  return entries.filter(validEntry).map((e) => {
+  const ids = new Set<string>();
+  return entries.map((e) => {
+    if (!validEntry(e) || ids.has(e.id)) throw new Error("Invalid or duplicate Refuseless model.");
+    ids.add(e.id);
     // Every vendor-offered level Pi can express is mapped to itself; the rest stay null.
     const offered = new Set<string>(
       (e.reasoning_efforts ?? []).filter((v) =>
@@ -114,25 +115,32 @@ export function catalogModels(entries: Entry[]): RefuselessModel[] {
     const thinkingLevelMap = Object.fromEntries(
       LEVELS.map((level) => [level, offered.has(level) ? level : null]),
     ) as ThinkingLevelMap;
-    const cost = costRates(e.pricing);
-    if (e.pricing?.long_context)
+    const cost: CatalogCost = e.pricing ? costRates(e.pricing)
+      : { input: null, output: null, cacheRead: null, cacheWrite: null };
+    if (e.pricing?.long_context && cost.input !== null)
       cost.tiers = [
         {
           ...costRates(e.pricing.long_context),
           inputTokensAbove: e.pricing.long_context.threshold,
         },
       ];
+    // Core projects only standard fields. Put qualifiers in the picker name, not label.
+    const name = displayName(e.id, e.abliterated)
+      + (e.max_output_tokens === undefined ? " (output limit fallback)" : "")
+      + (priceKnown({ cost }) ? "" : " (pricing unknown)");
+    if (!validDisplayTitle(name)) throw new Error("Invalid Refuseless model title.");
     return {
       type: "chat",
       provider: "refuseless",
-      api: "openai-completions",
-      baseUrl: "https://api.refuseless.com/v1",
+      api: "refuseless",
+      baseUrl: BASE_URL,
       id: e.id,
-      name: displayName(e.id, e.abliterated),
+      name,
       abliterated: e.abliterated,
       input: e.vision === true ? ["text", "image"] : ["text"],
       contextWindow: e.context_length!,
-      cost,
+      // Pi types even unpriced models as numeric. Keep core’s four nulls at runtime.
+      cost: cost as ModelCost,
       // docs.refuseless.com/api/models.md: `max_output_tokens` is the per-model limit the
       // gateway enforces ("Read it from the API rather than hard-coding it"). Only when a
       // row omits it, use the official Pi example's value (docs.refuseless.com/sdks.md).
@@ -148,15 +156,6 @@ export function catalogModels(entries: Entry[]): RefuselessModel[] {
       ...(offered.has(e.reasoning_default ?? "")
         ? { reasoningDefault: e.reasoning_default as ModelThinkingLevel }
         : {}),
-      // System role is the portable baseline; live system-role, usage, off/high and tool-history checks in evidence.
-      compat: {
-        supportsDeveloperRole: false,
-        supportsStore: false,
-        supportsUsageInStreaming: true,
-        supportsReasoningEffort: true,
-        thinkingFormat: "openai",
-        maxTokensField: "max_tokens",
-      },
     };
   });
 }
